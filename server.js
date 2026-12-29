@@ -490,6 +490,36 @@ R['POST /api/admin/gems'] = ({ u, body }) => {
   return { user: t.name, gems: t.gems };
 };
 
+// ---------- Servidores partner (los ven todos los jugadores) ----------
+const HOST_RE = /^[\w.-]{1,100}(:\d{1,5})?$/;
+R['GET /api/partners'] = () => ({ partners: DB.partners || [] });
+R['POST /api/admin/partners'] = ({ u, body }) => {
+  needAdmin(u);
+  if (Array.isArray(body.list)) { // lista completa, desde el launcher
+    const hosts = new Set();
+    DB.partners = body.list.slice(0, 30).flatMap((p) => {
+      const h = String(p?.host || '').trim().toLowerCase();
+      if (!HOST_RE.test(h) || hosts.has(h)) return [];
+      hosts.add(h);
+      const s = (v, n) => String(v || '').trim().slice(0, n);
+      return [{ id: 'p' + sha(h).slice(0, 10), host: h, name: s(p.name || h, 28), desc: s(p.desc, 120), url: /^https:\/\/\S+$/i.test(p.url || '') ? s(p.url, 200) : '', color: /^#[0-9a-f]{6}$/i.test(p.color || '') ? p.color : '#8b46f0', bedrock: HOST_RE.test(p.bedrock || '') ? p.bedrock : '', main: p.main === true, logo: /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(p.logo || '') && p.logo.length < 200000 ? p.logo : '' }];
+    });
+    persist();
+    return { partners: DB.partners };
+  }
+  const host = String(body.host || '').trim().toLowerCase();
+  if (!HOST_RE.test(host)) throw bad('IP no válida. Ejemplo: play.miserver.com');
+  const list = (DB.partners || []).filter((p) => p.host !== host);
+  if (body.remove) { if (list.length === (DB.partners || []).length) throw bad('Ese partner no existe.', 404); }
+  else {
+    if (list.length >= 30) throw bad('Máximo 30 partners.');
+    const url = String(body.url || '').trim();
+    list.push({ id: 'p' + sha(host).slice(0, 10), host, name: String(body.name || host).trim().slice(0, 28), desc: String(body.desc || '').trim().slice(0, 120), url: /^https:\/\/\S+$/i.test(url) ? url.slice(0, 200) : '', color: '#8b46f0' });
+  }
+  DB.partners = list; persist();
+  return { partners: list };
+};
+
 // ---------- Bot de Discord (bot.js) ----------
 let pinged = 0; // una lectura cada 6 h evita que Supabase pause el proyecto gratis por inactividad
 function keepSupabase() {
@@ -500,11 +530,11 @@ function keepSupabase() {
 const bot = require('./bot')({ getDB: () => DB, persist, flush, limit, publicUrl: PUBLIC_URL });
 
 // ---------- HTTP ----------
-const PUBLIC = new Set(['POST /api/register', 'POST /api/login', 'GET /api/packs', 'GET /api/news', 'GET /api/looks']);
-function readBody(req) {
+const PUBLIC = new Set(['POST /api/register', 'POST /api/login', 'GET /api/packs', 'GET /api/news', 'GET /api/looks', 'GET /api/partners']);
+function readBody(req, max = 4096) {
   return new Promise((resolve, reject) => {
     let n = 0; const chunks = [];
-    req.on('data', (c) => { n += c.length; if (n > 4096) { reject(bad('Petición demasiado grande.', 413)); req.destroy(); } else chunks.push(c); });
+    req.on('data', (c) => { n += c.length; if (n > max) { reject(bad('Petición demasiado grande.', 413)); req.destroy(); } else chunks.push(c); });
     req.on('end', () => { try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}); } catch { reject(bad('JSON inválido.')); } });
     req.on('error', reject);
   });
@@ -536,7 +566,7 @@ const server = http.createServer(async (req, res) => {
     }
     const fn = R[route];
     if (!fn) return send(404, { error: 'No existe.' });
-    const body = req.method === 'POST' ? await readBody(req) : {};
+    const body = req.method === 'POST' ? await readBody(req, route === 'POST /api/admin/partners' ? 3e6 : 4096) : {};
     let u = null, token = null;
     if (!PUBLIC.has(route)) {
       token = (/^Bearer ([a-f0-9]{64})$/.exec(req.headers.authorization || '') || [])[1];
