@@ -11,6 +11,9 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const vm = require('vm');
+const quests = require('./quests');
+let NEWS = [];
+try { NEWS = JSON.parse(fs.readFileSync(path.join(__dirname, 'news.json'), 'utf8')); } catch { /* sin noticias */ }
 
 // Para hosts sin panel de variables (p. ej. Wispbyte): lee BuffServer/.env si existe (NOMBRE=valor por línea).
 try {
@@ -21,7 +24,7 @@ try {
 } catch { /* sin .env */ }
 
 const PORT = Number(process.env.PORT || process.env.SERVER_PORT) || 8787;
-const HOST = process.env.HOST || (process.env.RENDER ? '0.0.0.0' : '127.0.0.1'); // Render exige 0.0.0.0
+const HOST = process.env.HOST || '127.0.0.1';
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'accounts.json');
 const TRUST_PROXY = process.env.TRUST_PROXY === '1';
@@ -289,6 +292,7 @@ R['POST /api/daily'] = ({ u }) => {
 // desde el último cobro y con un tope diario.
 R['POST /api/earn'] = ({ u, body }) => {
   const now = Date.now(), day = utcDay();
+  if (quests.addPlay(u, body.ms, now)) persist();
   if (u.earn.day !== day) u.earn = { last: u.earn.last, day, gems: 0 };
   const claimed = Math.floor(Math.min(Math.max(Number(body.ms) || 0, 0), 4 * 3600e3) / 60000);
   const sinceLast = u.earn.last ? Math.floor((now - u.earn.last) / 60000) : 240;
@@ -299,6 +303,15 @@ R['POST /api/earn'] = ({ u, body }) => {
 };
 
 
+R['GET /api/news'] = () => ({ news: NEWS });
+R['GET /api/quests'] = ({ u }) => quests.list(u);
+R['POST /api/quests/claim'] = ({ u, body }) => {
+  let got;
+  try { got = quests.claim(u, String(body.id || '')); } catch (e) { throw bad(e.message); }
+  persist();
+  return { ...view(u), got };
+};
+
 // ---------- Pagos con Tebex (gemas) ----------
 // Variables: TEBEX_PUBLIC_TOKEN (token público de tu webstore), TEBEX_WEBHOOK_SECRET (secreto del endpoint de webhooks),
 // PUBLIC_URL (https://tu-dominio, para las páginas de retorno), TEBEX_CHECK_IP=1 (opcional: solo acepta las IP de Tebex).
@@ -306,6 +319,53 @@ R['POST /api/earn'] = ({ u, body }) => {
 // El launcher manda el id del paquete, nunca el importe; las gemas solo se acreditan al llegar el webhook firmado por Tebex,
 // una sola vez por transacción.
 const TEBEX_TOKEN = process.env.TEBEX_PUBLIC_TOKEN || '', TEBEX_WH = process.env.TEBEX_WEBHOOK_SECRET || '';
+// ---------- Amigos ----------
+const SEEN = new Map(), INVITES = new Map();
+const keyOf = (u) => Object.keys(DB.users).find((k) => DB.users[k] === u);
+const lists = (u) => { u.friends = u.friends || []; u.requests = u.requests || []; return u; };
+function social(u) {
+  const me = keyOf(u), now = Date.now();
+  lists(u);
+  const who = (k) => ({ user: k, mc: DB.users[k].mc || DB.users[k].name, online: now - (SEEN.get(k) || 0) < 60000 });
+  const inv = (INVITES.get(me) || []).filter((i) => i.exp > now && u.friends.includes(i.key));
+  return { friends: u.friends.filter((k) => DB.users[k]).map(who), requests: u.requests.filter((k) => DB.users[k]).map(who), invites: inv.map((i) => ({ from: who(i.key).mc, host: i.host })) };
+}
+R['POST /api/friends'] = ({ u, body }) => {
+  const me = keyOf(u), mc = String(body.mc || '');
+  SEEN.set(me, Date.now());
+  if (/^[A-Za-z0-9_]{3,16}$/.test(mc) && u.mc !== mc && !Object.values(DB.users).some((x) => x !== u && String(x.mc).toLowerCase() === mc.toLowerCase())) { u.mc = mc; persist(); }
+  return social(u);
+};
+R['POST /api/friends/add'] = ({ u, body }) => {
+  const n = String(body.nick || '').toLowerCase(), me = keyOf(u);
+  const k = Object.keys(DB.users).find((x) => String(DB.users[x].mc).toLowerCase() === n) || (Object.prototype.hasOwnProperty.call(DB.users, n) ? n : null);
+  if (!k) throw bad('Nadie con ese nick usa Buff todavía.', 404);
+  if (k === me) throw bad('Ese eres tú.');
+  const o = lists(DB.users[k]); lists(u);
+  if (u.friends.includes(k)) throw bad('Ya son amigos.');
+  if (!o.requests.includes(me)) { if (o.requests.length >= 50) throw bad('Esa persona tiene demasiadas solicitudes.'); o.requests.push(me); persist(); }
+  return social(u);
+};
+R['POST /api/friends/answer'] = ({ u, body }) => {
+  const me = keyOf(u), k = String(body.user || '');
+  if (!lists(u).requests.includes(k)) throw bad('Esa solicitud ya no existe.');
+  u.requests = u.requests.filter((x) => x !== k);
+  if (body.ok && DB.users[k]) { u.friends.push(k); const o = lists(DB.users[k]); if (!o.friends.includes(me)) o.friends.push(me); o.requests = o.requests.filter((x) => x !== me); }
+  persist(); return social(u);
+};
+R['POST /api/friends/remove'] = ({ u, body }) => {
+  const me = keyOf(u), k = String(body.user || '');
+  if (lists(u).friends.includes(k)) { u.friends = u.friends.filter((x) => x !== k); if (DB.users[k]) { const o = lists(DB.users[k]); o.friends = o.friends.filter((x) => x !== me); } persist(); }
+  return social(u);
+};
+R['POST /api/friends/invite'] = ({ u, body }) => {
+  const me = keyOf(u), k = String(body.user || ''), host = String(body.host || '');
+  if (!lists(u).friends.includes(k)) throw bad('Solo puedes invitar a tus amigos.');
+  if (!/^[\w.-]{3,100}(:\d{1,5})?$/.test(host)) throw bad('Dirección no válida.');
+  INVITES.set(k, [...(INVITES.get(k) || []).filter((i) => i.key !== me && i.exp > Date.now()), { key: me, host, exp: Date.now() + 600000 }]);
+  return social(u);
+};
+
 const PUBLIC_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || '').replace(/\/+$/, ''), CURRENCY = (process.env.TEBEX_CURRENCY || 'usd').toLowerCase();
 const TEBEX_IPS = new Set(['18.209.80.3', '54.87.231.232']);
 let PACKS = [];
@@ -434,7 +494,7 @@ function keepSupabase() {
 const bot = require('./bot')({ getDB: () => DB, persist, flush, limit, publicUrl: PUBLIC_URL });
 
 // ---------- HTTP ----------
-const PUBLIC = new Set(['POST /api/register', 'POST /api/login', 'GET /api/packs']);
+const PUBLIC = new Set(['POST /api/register', 'POST /api/login', 'GET /api/packs', 'GET /api/news']);
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let n = 0; const chunks = [];
