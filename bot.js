@@ -22,7 +22,7 @@ module.exports = function createBot({ getDB, persist, flush, limit, publicUrl, e
   const rank = (id) => ROLES[roleOf(id)][0];
   const view = (id) => {
     const u = store().users[id] || {}, role = roleOf(id);
-    return { id, username: u.username || id, avatar: u.avatar || null, role, roleLabel: ROLES[role][1], canManage: ROLES[role][0] >= 5 };
+    return { id, fixed: OWNERS.has(id), username: u.username || id, avatar: u.avatar || null, role, roleLabel: ROLES[role][1], canManage: ROLES[role][0] >= 5 };
   };
   const team = () => [...new Set([...OWNERS, ...Object.keys(store().users)])].map(view).sort((a, b) => ROLES[b.role][0] - ROLES[a.role][0]);
 
@@ -30,6 +30,20 @@ module.exports = function createBot({ getDB, persist, flush, limit, publicUrl, e
     const u = store().users[du.id] || (store().users[du.id] = { role: 'jugador' });
     u.username = String(du.global_name || du.username || du.id).slice(0, 40);
     u.avatar = du.avatar ? `https://cdn.discordapp.com/avatars/${du.id}/${du.avatar}.png?size=64` : null;
+  }
+
+  // Pone nombre y foto a quien todavía solo aparece como número (necesita DISCORD_BOT_TOKEN).
+  async function resolveNames() {
+    if (!TOKEN) return;
+    const missing = team().filter((u) => u.username === u.id && /^\d{15,25}$/.test(u.id)).slice(0, 10);
+    let changed = false;
+    await Promise.all(missing.map(async (u) => {
+      try {
+        const r = await fetch(`${API}/users/${u.id}`, { headers: { Authorization: 'Bot ' + TOKEN }, signal: AbortSignal.timeout(2000) });
+        if (r.ok) { remember(await r.json()); changed = true; }
+      } catch { /* se queda con el ID */ }
+    }));
+    if (changed) persist();
   }
 
   // Devuelve un mensaje de error, o '' si el rol se cambió.
@@ -112,7 +126,7 @@ module.exports = function createBot({ getDB, persist, flush, limit, publicUrl, e
     const now = Date.now();
     for (const [k, p] of pending) if (p.exp < now) pending.delete(k);
 
-    if (url.pathname === '/health' && (req.method === 'GET' || req.method === 'HEAD')) { json(res, 200, { ok: true, discord: ready }); return true; }
+    if (route === 'GET /health') { json(res, 200, { ok: true, discord: ready }); return true; }
     if (route === 'POST /discord/interactions') { await interaction(req, res); return true; }
     if (!ready) { json(res, 503, { error: 'Discord no está configurado en el servidor.' }); return true; }
 
@@ -159,7 +173,7 @@ module.exports = function createBot({ getDB, persist, flush, limit, publicUrl, e
       if (route === 'GET /me') json(res, 200, view(s.id));
       else if (route === 'POST /auth/logout') { store().sessions = store().sessions.filter((x) => x.h !== s.h); persist(); await flush(); json(res, 200, { ok: true }); }
       else if (route === 'GET /admin/users') {
-        if (rank(s.id) < 5) json(res, 403, { error: 'Sin permiso.' }); else json(res, 200, { users: team() });
+        if (rank(s.id) < 5) json(res, 403, { error: 'Sin permiso.' }); else { await resolveNames(); json(res, 200, { users: team() }); }
       } else if (route === 'POST /admin/role') {
         let b = {}; try { b = JSON.parse(await readRaw(req)); } catch { /* cuerpo vacío o roto */ }
         const err = await setRole(s.id, String(b.id || ''), String(b.role || ''));

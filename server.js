@@ -334,7 +334,13 @@ R['POST /api/friends'] = ({ u, body }) => {
   const me = keyOf(u), mc = String(body.mc || '');
   SEEN.set(me, Date.now());
   if (/^[A-Za-z0-9_]{3,16}$/.test(mc) && u.mc !== mc && !Object.values(DB.users).some((x) => x !== u && String(x.mc).toLowerCase() === mc.toLowerCase())) { u.mc = mc; persist(); }
+  const cos = Object.fromEntries(Object.entries(body.cos || {}).filter(([k, v]) => /^[a-z]{1,12}$/.test(k) && /^\w{1,40}$/.test(String(v))).slice(0, 16));
+  if (body.cos && JSON.stringify(cos) !== JSON.stringify(u.cos || {})) { u.cos = cos; persist(); }
   return social(u);
+};
+R['GET /api/looks'] = ({ req }) => {
+  const names = new Set(String(new URL(req.url, 'http://x').searchParams.get('n') || '').toLowerCase().split(',').filter(Boolean).slice(0, 60));
+  return { looks: Object.fromEntries(Object.values(DB.users).filter((x) => x.cos && names.has(String(x.mc).toLowerCase())).map((x) => [x.mc.toLowerCase(), x.cos])) };
 };
 R['POST /api/friends/add'] = ({ u, body }) => {
   const n = String(body.nick || '').toLowerCase(), me = keyOf(u);
@@ -494,7 +500,7 @@ function keepSupabase() {
 const bot = require('./bot')({ getDB: () => DB, persist, flush, limit, publicUrl: PUBLIC_URL });
 
 // ---------- HTTP ----------
-const PUBLIC = new Set(['POST /api/register', 'POST /api/login', 'GET /api/packs', 'GET /api/news']);
+const PUBLIC = new Set(['POST /api/register', 'POST /api/login', 'GET /api/packs', 'GET /api/news', 'GET /api/looks']);
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let n = 0; const chunks = [];
