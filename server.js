@@ -320,23 +320,42 @@ R['POST /api/quests/claim'] = ({ u, body }) => {
 // una sola vez por transacción.
 const TEBEX_TOKEN = process.env.TEBEX_PUBLIC_TOKEN || '', TEBEX_WH = process.env.TEBEX_WEBHOOK_SECRET || '';
 // ---------- Amigos ----------
-const SEEN = new Map(), INVITES = new Map();
+const SEEN = new Map(), INVITES = new Map(), WORLDS = new Map(), CHATS = new Map(), UNREAD = new Map(), LASTMSG = new Map();
 const keyOf = (u) => Object.keys(DB.users).find((k) => DB.users[k] === u);
 const lists = (u) => { u.friends = u.friends || []; u.requests = u.requests || []; return u; };
 function social(u) {
   const me = keyOf(u), now = Date.now();
   lists(u);
-  const who = (k) => ({ user: k, mc: DB.users[k].mc || DB.users[k].name, online: now - (SEEN.get(k) || 0) < 60000 });
+  const who = (k) => {
+    const online = now - (SEEN.get(k) || 0) < 150000, w = WORLDS.get(k);
+    return { user: k, mc: DB.users[k].mc || DB.users[k].name, online, world: online && w ? w : null, unread: UNREAD.get(me + '>' + k) || 0 };
+  };
   const inv = (INVITES.get(me) || []).filter((i) => i.exp > now && u.friends.includes(i.key));
   return { friends: u.friends.filter((k) => DB.users[k]).map(who), requests: u.requests.filter((k) => DB.users[k]).map(who), invites: inv.map((i) => ({ from: who(i.key).mc, host: i.host })) };
 }
 R['POST /api/friends'] = ({ u, body }) => {
   const me = keyOf(u), mc = String(body.mc || '');
   SEEN.set(me, Date.now());
+  // Mundo abierto: solo se guarda en memoria y solo lo ven tus amigos.
+  const w = body.world;
+  if (w && /^[\w.-]{3,100}(:\d{1,5})?$/.test(String(w.host))) WORLDS.set(me, { host: String(w.host), name: String(w.name || '').slice(0, 48), version: /^[\w.-]{1,20}$/.test(String(w.version)) ? String(w.version) : '' });
+  else WORLDS.delete(me);
   if (/^[A-Za-z0-9_]{3,16}$/.test(mc) && u.mc !== mc && !Object.values(DB.users).some((x) => x !== u && String(x.mc).toLowerCase() === mc.toLowerCase())) { u.mc = mc; persist(); }
   const cos = Object.fromEntries(Object.entries(body.cos || {}).filter(([k, v]) => /^[a-z]{1,12}$/.test(k) && /^\w{1,40}$/.test(String(v))).slice(0, 16));
   if (body.cos && JSON.stringify(cos) !== JSON.stringify(u.cos || {})) { u.cos = cos; persist(); }
   return social(u);
+};
+// Pase para la voz del juego: el launcher lo pide al pulsar Jugar. Solo sirve para /voice.
+R['POST /api/voice/ticket'] = ({ u, body }) => {
+  limit('ticket:' + u.name, 30, 600e3);
+  const mc = String(body.mc || '');
+  if (!/^[A-Za-z0-9_]{3,16}$/.test(mc)) throw bad('Nick no válido.');
+  if (Object.values(DB.users).some((x) => x !== u && String(x.mc).toLowerCase() === mc.toLowerCase())) throw bad('Ese nick lo usa otra cuenta Buff.', 409);
+  const ticket = crypto.randomBytes(32).toString('hex');
+  u.mc = mc;
+  u.voice = { h: sha(ticket), mc, exp: Date.now() + 14 * 864e5 };
+  persist();
+  return { ticket };
 };
 R['GET /api/looks'] = ({ req }) => {
   const names = new Set(String(new URL(req.url, 'http://x').searchParams.get('n') || '').toLowerCase().split(',').filter(Boolean).slice(0, 60));
@@ -370,6 +389,33 @@ R['POST /api/friends/invite'] = ({ u, body }) => {
   if (!/^[\w.-]{3,100}(:\d{1,5})?$/.test(host)) throw bad('Dirección no válida.');
   INVITES.set(k, [...(INVITES.get(k) || []).filter((i) => i.key !== me && i.exp > Date.now()), { key: me, host, exp: Date.now() + 600000 }]);
   return social(u);
+};
+
+// Chat entre amigos: en memoria, los últimos 50 mensajes por pareja.
+const pairOf = (u, body) => {
+  const me = keyOf(u), k = String(body.user || '');
+  if (!lists(u).friends.includes(k)) throw bad('Solo puedes chatear con tus amigos.');
+  return { me, k, id: [me, k].sort().join('|') };
+};
+const history = ({ me, k, id }) => {
+  UNREAD.delete(me + '>' + k);
+  return { msgs: (CHATS.get(id) || []).map((m) => ({ mine: m.from === me, text: m.text, wp: m.wp, t: m.t })) };
+};
+R['POST /api/friends/msgs'] = ({ u, body }) => history(pairOf(u, body));
+R['POST /api/friends/chat'] = ({ u, body }) => {
+  const p = pairOf(u, body), text = String(body.text || '').trim().slice(0, 300), now = Date.now();
+  let wp = null;
+  if (body.wp) {
+    const n = ['x', 'y', 'z'].map((c) => Math.trunc(Number(body.wp[c])));
+    if (!n.every((v) => Number.isFinite(v) && Math.abs(v) <= 3e7)) throw bad('Coordenadas no válidas.');
+    wp = { name: String(body.wp.name || 'Punto').slice(0, 32), x: n[0], y: n[1], z: n[2], dim: ['Overworld', 'Nether', 'End'].includes(body.wp.dim) ? body.wp.dim : 'Overworld' };
+  }
+  if (!text && !wp) throw bad('Mensaje vacío.');
+  if (now - (LASTMSG.get(p.me) || 0) < 700) throw bad('Vas muy rápido.', 429);
+  LASTMSG.set(p.me, now);
+  CHATS.set(p.id, [...(CHATS.get(p.id) || []), { from: p.me, text, wp, t: now }].slice(-50));
+  UNREAD.set(p.k + '>' + p.me, (UNREAD.get(p.k + '>' + p.me) || 0) + 1);
+  return history(p);
 };
 
 const PUBLIC_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || '').replace(/\/+$/, ''), CURRENCY = (process.env.TEBEX_CURRENCY || 'usd').toLowerCase();
@@ -584,6 +630,8 @@ const server = http.createServer(async (req, res) => {
     send(500, { error: 'Error del servidor.' });
   }
 });
+
+require('./voice')(server, { getDB: () => DB, limit });
 
 // ---------- Comandos de administración ----------
 const [, , cmd, a, b] = process.argv;
