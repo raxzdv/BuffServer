@@ -357,6 +357,30 @@ R['POST /api/voice/ticket'] = ({ u, body }) => {
   persist();
   return { ticket };
 };
+// ---------- Códigos cortos de perfil (tipo B83HF) ----------
+const CODE_ABC = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // sin 0/O ni 1/I, que se confunden
+R['POST /api/perfil'] = ({ body, ip }) => {
+  limit('perfil:' + ip, 20, 3600e3);
+  const data = String(body.data || '');
+  if (!data.startsWith('BUFF') || data.length > 32000) throw bad('Perfil no válido.');
+  const codes = DB.codes || (DB.codes = {});
+  let code = Object.keys(codes).find((k) => codes[k] === data);
+  if (!code) {
+    do { code = Array.from({ length: 5 }, () => CODE_ABC[crypto.randomInt(CODE_ABC.length)]).join(''); } while (codes[code]);
+    codes[code] = data;
+    const all = Object.keys(codes);
+    if (all.length > 1000) delete codes[all[0]]; // se borra el más antiguo
+    persist();
+  }
+  return { code };
+};
+R['GET /api/perfil'] = ({ req, ip }) => {
+  limit('ver-perfil:' + ip, 60, 3600e3);
+  const code = String(new URL(req.url, 'http://x').searchParams.get('c') || '').toUpperCase();
+  const data = DB.codes && Object.prototype.hasOwnProperty.call(DB.codes, code) ? DB.codes[code] : null;
+  if (!data) throw bad('Ese código no existe.', 404);
+  return { data };
+};
 R['GET /api/looks'] = ({ req }) => {
   const names = new Set(String(new URL(req.url, 'http://x').searchParams.get('n') || '').toLowerCase().split(',').filter(Boolean).slice(0, 60));
   return { looks: Object.fromEntries(Object.values(DB.users).filter((x) => x.cos && names.has(String(x.mc).toLowerCase())).map((x) => [x.mc.toLowerCase(), x.cos])) };
@@ -576,7 +600,7 @@ function keepSupabase() {
 const bot = require('./bot')({ getDB: () => DB, persist, flush, limit, publicUrl: PUBLIC_URL });
 
 // ---------- HTTP ----------
-const PUBLIC = new Set(['POST /api/register', 'POST /api/login', 'GET /api/packs', 'GET /api/news', 'GET /api/looks', 'GET /api/partners']);
+const PUBLIC = new Set(['POST /api/register', 'POST /api/login', 'GET /api/packs', 'GET /api/news', 'GET /api/looks', 'GET /api/partners', 'POST /api/perfil', 'GET /api/perfil']);
 function readBody(req, max = 4096) {
   return new Promise((resolve, reject) => {
     let n = 0; const chunks = [];
@@ -612,7 +636,7 @@ const server = http.createServer(async (req, res) => {
     }
     const fn = R[route];
     if (!fn) return send(404, { error: 'No existe.' });
-    const body = req.method === 'POST' ? await readBody(req, route === 'POST /api/admin/partners' ? 3e6 : 4096) : {};
+    const body = req.method === 'POST' ? await readBody(req, route === 'POST /api/admin/partners' ? 3e6 : route === 'POST /api/perfil' ? 40000 : 4096) : {};
     let u = null, token = null;
     if (!PUBLIC.has(route)) {
       token = (/^Bearer ([a-f0-9]{64})$/.exec(req.headers.authorization || '') || [])[1];
