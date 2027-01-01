@@ -117,13 +117,18 @@ module.exports = function createBot({ getDB, persist, flush, limit, publicUrl, e
   // Devuelve true si la ruta era del bot.
   async function handle(req, res, url, ip) {
     const route = `${req.method === 'OPTIONS' ? 'OPTIONS' : req.method} ${url.pathname}`;
-    const isBot = /^\/(health|me|auth\/\w+|admin\/(users|role)|discord\/interactions)$/.test(url.pathname);
+    const isBot = /^\/(health|me|event|auth\/\w+|admin\/(users|role)|discord\/interactions)$/.test(url.pathname);
     if (!isBot) return false;
     res.setHeader('Access-Control-Allow-Origin', '*'); // el launcher de Tauri llama desde su webview; se usa token, no cookies
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return true; }
     const now = Date.now();
+    if (route === 'GET /event') { // público: lo consultan el mod y el launcher
+      const e = store().event;
+      json(res, 200, e && e.until > now ? { type: e.type, id: e.id, left: Math.round((e.until - now) / 1000) } : { type: 'none' });
+      return true;
+    }
     for (const [k, p] of pending) if (p.exp < now) pending.delete(k);
 
     if (route === 'GET /health') { json(res, 200, { ok: true, discord: ready }); return true; }
@@ -172,6 +177,15 @@ module.exports = function createBot({ getDB, persist, flush, limit, publicUrl, e
       if (!s) { json(res, 401, { error: 'Vuelve a vincular tu Discord.' }); return true; }
       if (route === 'GET /me') json(res, 200, view(s.id));
       else if (route === 'POST /auth/logout') { store().sessions = store().sessions.filter((x) => x.h !== s.h); persist(); await flush(); json(res, 200, { ok: true }); }
+      else if (route === 'POST /event') {
+        if (roleOf(s.id) !== 'owner') { json(res, 403, { error: 'Solo el Owner puede lanzar eventos.' }); return true; }
+        let b = {}; try { b = JSON.parse(await readRaw(req)); } catch { /* cuerpo vacío o roto */ }
+        const type = String(b.type || '');
+        if (!['none', 'navidad', 'halloween', 'anonuevo'].includes(type)) { json(res, 400, { error: 'Evento desconocido.' }); return true; }
+        const min = Math.min(1440, Math.max(1, Number(b.minutes) || 30));
+        store().event = type === 'none' ? null : { type, id: Date.now(), until: Date.now() + min * 60000 };
+        persist(); await flush(); json(res, 200, { ok: true });
+      }
       else if (route === 'GET /admin/users') {
         if (rank(s.id) < 5) json(res, 403, { error: 'Sin permiso.' }); else { await resolveNames(); json(res, 200, { users: team() }); }
       } else if (route === 'POST /admin/role') {

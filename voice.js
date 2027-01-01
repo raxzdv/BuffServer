@@ -21,9 +21,22 @@ module.exports = function voice(server, { getDB, limit }) {
 
   function onText(c, buf) {
     let m; try { m = JSON.parse(buf.toString('utf8')); } catch { return; }
+    if (m && Number.isInteger(m.emote)) return onEmote(c, m.emote);
     if (!m || typeof m.near !== 'object' || !m.near) return;
     c.near = new Map(Object.entries(m.near).slice(0, 60)
       .map(([k, v]) => [k.toLowerCase(), Number(v)]).filter(([, v]) => v >= 0 && v <= RANGE));
+  }
+
+  // Bailes: mismo criterio que la voz (solo entre quienes se ven cerca), como mucho 2 por segundo.
+  function onEmote(c, id) {
+    const now = Date.now();
+    if (id < 0 || id > 15 || now - (c.danced || 0) < 500) return;
+    c.danced = now;
+    const msg = frame(1, Buffer.from(JSON.stringify({ emote: id, from: c.name })));
+    for (const nick of c.near.keys()) {
+      const p = clients.get(nick);
+      if (p && p !== c && p.near.has(c.nick)) p.sock.write(msg);
+    }
   }
 
   function onAudio(c, data) {
